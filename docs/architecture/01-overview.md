@@ -106,7 +106,8 @@ flowchart TD
 ┌─────────────────────────────────────────────────────────────────┐
 │         HASH BUCKET (hash_bucket_operation.c)                   │
 │   Each bucket owns a sub-hash-table + manages resizing          │
-│   Lock: pthread_mutex_t resizing_lock                           │
+│   Lock: pthread_rwlock_t resizing_lock                           │
+│         (shared for normal access; exclusive for resize)         │
 └───────────────────────────┬─────────────────────────────────────┘
                             │
                             ▼

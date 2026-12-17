@@ -66,15 +66,6 @@ add_custom_target(run-unit-tests
     DEPENDS unit_tests
 )
 
-# Target for integration test (if enabled)
-if(BUILD_INTEGRATION_TESTS)
-    add_custom_target(run-concurrency-test
-        COMMAND $<TARGET_FILE:concurrency_test>
-        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-        DEPENDS concurrency_test
-    )
-endif()
-
 # Target for coverage analysis (when BUILD_COVERAGE is ON)
 if(BUILD_COVERAGE)
     add_custom_target(coverage-simple

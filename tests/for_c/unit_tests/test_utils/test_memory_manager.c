@@ -1,7 +1,58 @@
 
 #include "unity.h"
 #include "utils/memory_manager.h"
+#include <stdatomic.h>
+#include <stdint.h>
 #include <string.h>
+
+enum { POOL_TEST_THREADS = 4, POOL_TEST_BLOCKS_PER_THREAD = 512 };
+
+typedef struct {
+    void **blocks;
+    atomic_bool *start;
+    bool release;
+} pool_test_thread_args;
+
+static void *pool_test_worker(void *arg) {
+    pool_test_thread_args *args = arg;
+    while (!atomic_load(args->start)) { }
+
+    for (size_t i = 0; i < POOL_TEST_BLOCKS_PER_THREAD; ++i) {
+        if (args->release) {
+            free_memory(args->blocks[i], true);
+        } else {
+            args->blocks[i] = allocate_memory_from_pool();
+        }
+    }
+    return NULL;
+}
+
+static int run_pool_test_workers(void **blocks, bool release) {
+    pthread_t threads[POOL_TEST_THREADS];
+    pool_test_thread_args args[POOL_TEST_THREADS];
+    atomic_bool start = ATOMIC_VAR_INIT(false);
+    int created = 0;
+    int result = 0;
+
+    for (int i = 0; i < POOL_TEST_THREADS; ++i) {
+        args[i] = (pool_test_thread_args){blocks + i * POOL_TEST_BLOCKS_PER_THREAD, &start, release};
+        result = pthread_create(&threads[i], NULL, pool_test_worker, &args[i]);
+        if (result != 0) break;
+        ++created;
+    }
+    atomic_store(&start, true);
+    for (int i = 0; i < created; ++i) {
+        int join_result = pthread_join(threads[i], NULL);
+        if (join_result != 0) result = join_result;
+    }
+    return result;
+}
+
+static int compare_pool_test_blocks(const void *left, const void *right) {
+    uintptr_t a = (uintptr_t)*(void *const *)left;
+    uintptr_t b = (uintptr_t)*(void *const *)right;
+    return (a > b) - (a < b);
+}
 
 // =============================
 // Memory Manager Test Utilities
@@ -111,6 +162,29 @@ void test_allocate_and_free_memory_from_pool(void) {
     cleanup_memory_manager();
 }
 
+void test_pool_is_synchronized_when_client_concurrency_is_disabled(void) {
+    enum { BLOCK_COUNT = POOL_TEST_THREADS * POOL_TEST_BLOCKS_PER_THREAD };
+    void *blocks[BLOCK_COUNT];
+    void *original_blocks[BLOCK_COUNT];
+    memory_manager_config config = valid_pool_config();
+    config.bucket_size = BLOCK_COUNT;
+    config.pre_allocation_factor = 1.0;
+    TEST_ASSERT_EQUAL_INT(SUCCESS, initialize_memory_manager(config));
+
+    for (int round = 0; round < 8; ++round) {
+        TEST_ASSERT_EQUAL_INT(0, run_pool_test_workers(blocks, false));
+        qsort(blocks, BLOCK_COUNT, sizeof(blocks[0]), compare_pool_test_blocks);
+        for (size_t i = 0; i < BLOCK_COUNT; ++i) {
+            TEST_ASSERT_NOT_NULL(blocks[i]);
+            if (i > 0) TEST_ASSERT_TRUE(blocks[i - 1] != blocks[i]);
+            if (round > 0) TEST_ASSERT_EQUAL_PTR(original_blocks[i], blocks[i]);
+        }
+        if (round == 0) memcpy(original_blocks, blocks, sizeof(blocks));
+        TEST_ASSERT_EQUAL_INT(0, run_pool_test_workers(blocks, true));
+    }
+    TEST_ASSERT_EQUAL_INT(SUCCESS, cleanup_memory_manager());
+}
+
 void test_allocate_and_free_memory_no_pool(void) {
     // Arrange
     memory_manager_config config = valid_no_pool_config();
@@ -206,6 +280,7 @@ int test_memory_manager_main(void) {
 
     // Allocation & Free
     RUN_TEST(test_allocate_and_free_memory_from_pool);
+    RUN_TEST(test_pool_is_synchronized_when_client_concurrency_is_disabled);
     RUN_TEST(test_allocate_and_free_memory_no_pool);
     RUN_TEST(test_allocate_memory_and_free);
     RUN_TEST(test_callocate_memory_and_free);

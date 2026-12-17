@@ -345,12 +345,11 @@ After Phase 5 (atomic swap):
   - **GET**: Reading and checking `is_deleted`
   - **DELETE**: Setting `is_deleted = true`
 
-### Lock 3: Resizing Lock (Binary)
-- **Protects**: Consistency during resize operations
-- **Serializes**: Regular operations vs. resize process
-- **When acquired**: All operations check if resize in progress
-  - **If YES**: Acquire lock before proceeding
-  - **If NO**: Proceed without lock (fast path)
+### Lock 3: Resizing Read/Write Lock
+- **Primitive**: `pthread_rwlock_t resizing_lock`
+- **Protects**: Resize state and the lifetime of the live table used by normal operations
+- **Normal path**: Every operation takes the lock shared, checks `is_resizing`, and holds the shared lock through its table access. This keeps resize from snapshotting, swapping, or freeing a table while that operation is using it.
+- **Resize path**: If `is_resizing` is true, the operation releases the shared lock before taking the lock exclusively to route through the resize-aware handler. Resize initialization and finalization also take the lock exclusively.
 
 ---
 
@@ -362,7 +361,7 @@ After Phase 5 (atomic swap):
 ```
 1. SET validates & hashes key
 2. Detects: is_resizing = true
-3. Acquires resizing_lock ← Serialization point!
+3. Releases shared resizing_lock, then acquires it exclusively
 4. Determines operation type:
    - Is it a new key or existing key?
 5. Records operation in SET BUFFER:
@@ -383,7 +382,7 @@ Note: Actual SET is NOT applied immediately
 ```
 1. GET validates & hashes key
 2. Detects: is_resizing = true
-3. Acquires resizing_lock ← Serialization point!
+3. Releases shared resizing_lock, then acquires it exclusively
 4. Search order:
    a. Check DELETE BUFFER
       If key is marked deleted → return NOT_FOUND ✗
@@ -410,7 +409,7 @@ Note: Actual SET is NOT applied immediately
 ```
 1. DELETE validates & hashes key
 2. Detects: is_resizing = true
-3. Acquires resizing_lock ← Serialization point!
+3. Releases shared resizing_lock, then acquires it exclusively
 4. Records operation in DELETE BUFFER:
    Buffer entry: (key)
 5. Releases resizing_lock
@@ -599,8 +598,8 @@ Step-by-step:
    └─> hash_sub = 12
 
 3. Resize Status Check
-   └─> is_resizing? YES
-   └─> acquire_resizing_lock() ← Serialization point!
+   └─> Acquire resizing_lock shared; is_resizing? YES
+   └─> Release shared lock, then acquire resizing_lock exclusively
 
 4. Determine operation type
    └─> Search old table snapshot: key "dave" not found
@@ -635,8 +634,8 @@ Step-by-step:
    └─> hash_sub = 7
 
 3. Resize Status Check
-   └─> is_resizing? YES
-   └─> acquire_resizing_lock() ← Serialization point!
+   └─> Acquire resizing_lock shared; is_resizing? YES
+   └─> Release shared lock, then acquire resizing_lock exclusively
 
 4. Determine operation type
    └─> Search old table snapshot: key "alice" found

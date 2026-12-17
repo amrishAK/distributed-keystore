@@ -28,7 +28,7 @@ The pool is created during `initialize_memory_manager()` based on configuration:
 
 - **Pool size:** `ceil(bucket_size * pre_allocation_factor)` nodes
 - **Block size:** `sizeof(linked_list_node)`
-- **Thread-safety:** Optional `pthread_mutex_t` if concurrency is enabled
+- **Thread-safety:** An initialized pool uses a `pthread_mutex_t`, independently of the client concurrency setting. A zero pre-allocation factor creates no pool.
 
 Example:
 ```c
@@ -59,7 +59,7 @@ Pool State Machine:
 │                                  (LIFO stack for reuse)     │
 │  available_blocks: 190                                      │
 │  total_blocks: 192                                          │
-│  pool_lock: pthread_mutex_t (optional)                      │
+│  pool_lock: pthread_mutex_t                                 │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -129,7 +129,7 @@ If the pool is exhausted, fall back to standard `malloc`:
 ```text
 allocate_memory_from_pool()
 │
-├─ Lock pool_lock (if concurrent)
+├─ Lock pool_lock
 │
 ├─ Is reusable_blocks > 0?
 │  ├─ YES ─► Return free_block_list[--reusable_blocks]
@@ -139,7 +139,7 @@ allocate_memory_from_pool()
 │           │
 │           └─ NO ──► Return malloc(block_size)  [exhausted → heap]
 │
-└─ Unlock pool_lock (if concurrent)
+└─ Unlock pool_lock
 ```
 
 ---
@@ -153,7 +153,7 @@ When `free_memory(ptr, is_pool=true)` is called:
 ```text
 free_memory(ptr, is_pool=true)
 │
-├─ Lock pool_lock (if concurrent)
+├─ Lock pool_lock
 │
 ├─ Is this pointer from the pool?
 │  ├─ YES ──► Is reusable_blocks < total_blocks?
@@ -164,7 +164,7 @@ free_memory(ptr, is_pool=true)
 │  │
 │  └─ NO ───► free(ptr)  [external block → heap]
 │
-└─ Unlock pool_lock (if concurrent)
+└─ Unlock pool_lock
 ```
 
 **Pool ownership check:** The allocator verifies:
@@ -175,7 +175,8 @@ free_memory(ptr, is_pool=true)
 
 ## 5. Thread Safety
 
-When `is_concurrency_enabled = true`:
+Pool synchronization is always enabled, regardless of `is_concurrency_enabled`.
+The client setting controls sub-bucket and data-node locking, not memory-pool locking.
 
 | Operation | Protection |
 |-----------|-----------|

@@ -9,6 +9,7 @@
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${script_dir}/common.sh"
 mode="${1:-fast}"
 
 case "${mode}" in

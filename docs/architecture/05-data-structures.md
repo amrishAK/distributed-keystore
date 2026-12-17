@@ -42,7 +42,7 @@ hash_table_memory_pool
     ├── sub_hash_table_ptr ─────────────┐
     ├── snapshot_sub_hash_table_ptr     │ (non-NULL only during resize)
     ├── resizing_buffer_ptr             │ (non-NULL only during resize)
-    ├── resizing_lock (mutex)           │ (guards resize state transitions)
+    ├── resizing_lock (rwlock)           │ (guards fast-path lifetime and resize transitions)
     ├── node_count                      │
     ├── is_resizing (bool)              │
     └── sub_hash_table_config           │
@@ -224,7 +224,7 @@ sub_hash_table_config (held in both hash_bucket and sub_hash_table_memory_pool)
 │   └── Enable Bloom filters in all sub-buckets for negative-lookup optimization
 │
 └── is_concurrency_enabled (bool)
-    └── Gate all lock acquisitions; if false, operate lock-free (single-threaded mode)
+    └── Controls sub-bucket/node locking; hash_bucket resizing_lock still protects resize state and table lifetime
 ```
 
 **Why immutable after creation?**
@@ -242,13 +242,14 @@ The keystore maintains a fast allocation arena for `linked_list_node` structures
 
 ```text
 memory_pool (per sub-hash-table)
-├── pool_ptr (void*, pre-allocated arena)
-├── pool_size (size_t, total bytes allocated)
+├── pool_start_ptr (void*, pre-allocated arena)
 ├── block_size (size_t, sizeof(linked_list_node))
-├── available_blocks (atomic counter)
+├── available_blocks (size_t, remaining sequential blocks)
 ├── total_blocks (size_t)
-├── next_free_block_ptr (void*, stack of free blocks)
-└── pool_lock (pthread_spinlock_t, protects next_free_block_ptr)
+├── next_block_ptr (void*, next sequential block)
+├── reusable_blocks (size_t, free-block stack depth)
+├── free_block_list (void**, stack of reusable blocks)
+└── pool_lock (pthread_mutex_t, protects pool metadata)
 ```
 
 **Allocation strategy:**
@@ -259,12 +260,13 @@ memory_pool (per sub-hash-table)
 **Why a pool?**
 - `linked_list_node` is small (few cache lines) and frequently allocated/freed during collisions
 - Reduces malloc fragmentation and allocation latency
-- Lock contention is minimal (spinlock, short hold time)
+- Lock contention is minimized by a short critical section
 
 See [Memory Management](09-memory-management.md) for detailed ownership semantics and cleanup policy.
 
-The pool mutex is initialized only for concurrent configurations. Single-threaded
-configurations use the same pool metadata without lock overhead.
+When pre-allocation is enabled, the pool mutex is initialized regardless of the
+`is_concurrency_enabled` client setting. Pool metadata is synchronized because
+pool access may occur from concurrent keystore or background-task paths.
 
 ---
 

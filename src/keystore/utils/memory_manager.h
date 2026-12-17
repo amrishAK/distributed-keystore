@@ -54,7 +54,8 @@ int initialize_memory_manager(const memory_manager_config config);
  *
  * This function frees any memory and resources allocated for the memory pools,
  * ensuring no memory leaks occur. It should be called before program termination
- * to properly release all memory managed by the memory manager.
+ * to properly release all memory managed by the memory manager. All pool users,
+ * including background workers, must have stopped before this function is called.
  *
  * @return 0 on success, or a negative error code on failure.
  */
@@ -67,6 +68,7 @@ int cleanup_memory_manager(void);
  *
  * This function attempts to allocate a memory block from the designated memory pool.
  * If the pool is exhausted, it falls back to standard malloc().
+ * Pool access is synchronized independently of the client concurrency setting.
  *
  * @return Pointer to the allocated memory block, or NULL if allocation fails.
  */

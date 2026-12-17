@@ -57,7 +57,7 @@ typedef struct
  *   - sub_bucket_size: Size of the sub memory pool buckets.
  *   - pre_allocation_factor: Factor determining the amount of memory to pre-allocate.
  *   - allocate_list_pool: Flag to enable or disable allocation from a linked list memory pool.
- *   - is_concurrency_enabled: Flag to enable or disable concurrency control in memory management.
+ *   - is_concurrency_enabled: Client concurrency setting; pool access is always synchronized.
  */
 typedef struct memory_manager_config {
     unsigned int bucket_size;

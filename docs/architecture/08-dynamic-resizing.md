@@ -55,12 +55,14 @@ else
 
 ## 2. Resize Lifecycle
 
-The resize process unfolds in four sequential phases, with the first and fourth phases guarded by the `resizing_lock` mutex.
+The resize process unfolds in four sequential phases. Normal operations hold `resizing_lock` shared through live-table access. Initialization and finalization take it exclusively, so they wait for in-flight fast-path operations before snapshotting, swapping, or freeing a table. Publishing and unpublishing the destination-table pointer are also protected by the exclusive lock.
 
 ### Phase 1: Trigger Detection
 
-**Caller:** `upsert_node_to_sub_hash_table()` (in sub-hash-bucket)  
-**Lock held:** None yet  
+**Caller:** `upsert_node_to_sub_hash_table()` (in sub-hash-bucket)
+
+**Lock held:** `resizing_lock` shared; sub-bucket locks as required
+
 **Action:**  
 - Increment `total_node_count` and `active_node_count`
 - Call `_check_for_resize_condition(sub_bucket)`
@@ -70,16 +72,15 @@ The resize process unfolds in four sequential phases, with the first and fourth 
 ```
 Client thread calls upsert_node_to_hash_bucket()
     ↓
-[is_resizing == false?]
-    ├─ YES → Call upsert_node_to_sub_hash_table()
-    │         └─ Detects pressure → returns code 20
-    │
-    └─ NO → Route to resizing-aware handler
-            (will re-check and buffer if needed)
+Acquire resizing_lock shared; check is_resizing
+    ├─ false → operate on live table while shared lock is held
+    │           └─ Detects pressure → returns code 20; release shared lock
+    └─ true  → release shared lock; acquire resizing_lock exclusively
+                └─ route to resizing-aware handler
 
-Code 20 detected in upsert_node_to_hash_bucket()
+Code 20 detected after releasing the shared lock
     ↓
-Acquire resizing_lock
+Acquire resizing_lock exclusively
     ↓
 Call initialize_hash_bucket_resizing()
     ↓
@@ -92,8 +93,10 @@ Return code 20 to caller
 
 ### Phase 2: Initialization
 
-**Caller:** `upsert_node_to_hash_bucket()` (holding `resizing_lock`)  
-**Lock held:** `resizing_lock`  
+**Caller:** `upsert_node_to_hash_bucket()` (holding `resizing_lock` exclusively)
+
+**Lock held:** `resizing_lock` (write lock)
+
 **Action:**  
 1. Set `is_resizing = true`
 2. Snapshot: `snapshot_sub_hash_table_ptr = sub_hash_table_ptr`
@@ -171,8 +174,10 @@ Move to Phase 4 (finalization)
 
 ### Phase 4: Finalization
 
-**Caller:** `hash_bucket_resize_worker()` (holding `resizing_lock`)  
-**Lock held:** `resizing_lock`  
+**Caller:** `hash_bucket_resize_worker()` (holding `resizing_lock` exclusively)
+
+**Lock held:** `resizing_lock` (write lock)
+
 **Action:**  
 1. Commit remaining buffered operations to the new table
 2. Swap: `sub_hash_table_ptr = new_sub_hash_table`
@@ -221,10 +226,10 @@ Move to Phase 4 (finalization)
 ### Synchronization Points
 
 ```
-Phase 1: Trigger detection (no lock)
+Phase 1: Trigger detection (resizing_lock held shared)
     │
     ▼
-Phase 2: Initialization (resizing_lock held)
+Phase 2: Initialization (resizing_lock held exclusively)
     │
     ├─► Resize worker spawned (detached) ────────┐
     │                                            │
@@ -237,10 +242,11 @@ Client threads routing decisions             Background execution:
 │  └─ Deletes → append to buffers               ├─ Migrate snapshot → new table
 │                                               │
 ├─ is_resizing? NO                              ├─ Join chase worker (wait completion)
-│  └─ Direct operation on new table             │
+│  └─ Direct operation on live table while      │
+│     holding resizing_lock shared              │
 │                                               ▼
 (Clients may see resizing complete             Phase 4: Finalization
- while their request was in-flight)            (resizing_lock held again)
+ while their request was in-flight)            (resizing_lock held exclusively)
                                                  │
                                                  ├─ Commit remaining buffers
                                                  ├─ Swap pointers
@@ -329,9 +335,9 @@ T0: Resize worker in Phase 3 (migration underway)
     └─ Chase worker consuming buffered operations
 
 T1: Client thread calls upsert_node_to_hash_bucket()
-    └─ Checks: is_resizing == true
-    └─ Routes to resizing-aware code path
-    └─ Attempts to acquire resizing_lock (may block briefly)
+    └─ Acquires resizing_lock shared and checks is_resizing
+    └─ If true, releases the shared lock
+    └─ Acquires resizing_lock exclusively for the resize-aware path
 
 T2: Client acquires lock (if Phase 4 started, lock is held by worker)
     └─ If Phase 3 still running:

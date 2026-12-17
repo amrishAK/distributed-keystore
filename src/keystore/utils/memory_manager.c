@@ -128,17 +128,12 @@ int _create_memory_pool(memory_pool *pool, size_t block_size)
     pool->reusable_blocks = 0;
     pool->is_initialized = false;
 
-    if(g_config.is_concurrency_enabled)
-    {
-        // Only initialize the mutex when the pool is expected to be accessed
-        // concurrently; the single-thread path remains lock-free.
-        if(pthread_mutex_init(&pool->pool_lock, NULL) != 0) return ERR_RESOURCE_INIT_FAILED; // Mutex initialization failed
-    }
+    if(pthread_mutex_init(&pool->pool_lock, NULL) != 0) return ERR_RESOURCE_INIT_FAILED;
 
     // Allocate memory for the pool
     pool->next_block_ptr = malloc(block_size * pool->total_blocks);
     if(pool->next_block_ptr == NULL) {
-        if(g_config.is_concurrency_enabled) pthread_mutex_destroy(&pool->pool_lock);
+        pthread_mutex_destroy(&pool->pool_lock);
         return ERR_MEMORY_ALLOCATION_FAILED; // Memory allocation failed
     }
 
@@ -148,7 +143,7 @@ int _create_memory_pool(memory_pool *pool, size_t block_size)
     {
         free(pool->next_block_ptr);
         pool->next_block_ptr = NULL;
-        if(g_config.is_concurrency_enabled) pthread_mutex_destroy(&pool->pool_lock);
+        pthread_mutex_destroy(&pool->pool_lock);
         return ERR_MEMORY_ALLOCATION_FAILED; // Memory allocation failed
     }
 
@@ -294,7 +289,7 @@ int _cleanup_memory_pool(memory_pool *pool)
     }
 
     // Destroy mutex if needed
-    if(pool->is_initialized && g_config.is_concurrency_enabled) {
+    if(pool->is_initialized) {
         pthread_mutex_destroy(&pool->pool_lock);
     }
 
@@ -310,7 +305,7 @@ int _cleanup_memory_pool(memory_pool *pool)
 
 static void _lock_pool(memory_pool *pool)
 {
-    if(pool == NULL || !pool->is_initialized || !g_config.is_concurrency_enabled) {
+    if(pool == NULL || !pool->is_initialized) {
         return;
     }
 
@@ -319,7 +314,7 @@ static void _lock_pool(memory_pool *pool)
 
 static void _unlock_pool(memory_pool *pool)
 {
-    if(pool == NULL || !pool->is_initialized || !g_config.is_concurrency_enabled) {
+    if(pool == NULL || !pool->is_initialized) {
         return;
     }
 

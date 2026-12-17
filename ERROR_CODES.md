@@ -158,43 +158,6 @@ Possible codes: `SUCCESS` (0), errors: -11, -12, -20, -21, -22
 > - `RESZING` should be `RESIZING` (missing 'I')
 >
 > For now, use the constants as defined in the header files and reference this document for canonical descriptions.
-| -62   | ERR_UNSUPPORTED_SUB_HASH_TABLE_OP  | Unsupported sub-hash table op | Review operation type; use correct API |
-| -63   | ERR_SUB_HASH_TABLE_RESIZE_FAILED   | Sub-hash table resize failed  | Check memory availability; verify resize logic |
-| -64   | ERR_SUB_HASH_BUCKET_NOT_INITIALIZED| Sub-hash bucket not initialized | Initialize bucket; verify parent table state |
-
-
-### Linked List Operation Errors
-| Code  | Name                             | Meaning/Description           | Recovery |
-|-------|----------------------------------|-------------------------------|----------|
-| -70   | ERR_LINKED_LIST_NODE_NOT_FOUND   | Linked list node not found    | Verify key exists; check list traversal logic |
-| -71   | ERR_LINKED_LIST_NODE_CREATION_FAILED | Linked list node creation failed | Check memory availability; verify node factory |
-| -72   | ERR_UNSUPPORTED_LINKED_LIST_OP   | Unsupported linked list op    | Use correct list operation; check API |
-
-
-### Data Node Operation Errors
-| Code  | Name                        | Meaning/Description           | Recovery |
-|-------|-----------------------------|-------------------------------|----------|
-| -80   | ERR_DATA_NODE_NOT_FOUND     | Data node not found           | Verify key exists in table; check traversal |
-| -81   | ERR_DATA_NODE_UPDATE_FAILED | Data node update failed       | Check lock state; verify value size; retry |
-| -82   | ERR_UNSUPPORTED_DATA_NODE_OP| Unsupported data node op      | Use correct node operation; verify API |
-| -83   | ERR_DATA_NODE_CREATION_FAILED | Data node creation failed    | Check memory; verify value size valid |
-
-
-### Pool/Manager Specific
-| Code  | Name                      | Meaning/Description           | Recovery |
-|-------|---------------------------|-------------------------------|----------|
-| -90   | ERR_POOL_NOT_INITIALIZED  | Memory pool not initialized   | Initialize memory pool before allocation |
-| -91   | ERR_POOL_EXHAUSTED        | Memory pool exhausted         | Increase pool size; free unused blocks; retry |
-| -92   | ERR_POOL_CORRUPTION_DETECTED | Memory pool corruption detected | Verify pool integrity; enable memory sanitizer; inspect allocations |
-
-
-### Platform/Threading
-| Code   | Name                        | Meaning/Description         | Recovery |
-|--------|-----------------------------|-----------------------------|----------|
-| -100   | ERR_UNSUPPORTED_PLATFORM    | Platform not supported      | Check platform compatibility; enable platform-specific code |
-| -101   | ERR_THREAD_CREATION_FAILED  | Thread creation failed      | Verify thread limit; check system resources; retry |
-| -102   | ERR_MAX_RETRY_EXCEEDED      | Max retry attempts exceeded | Increase retry limit or backoff threshold; investigate root cause |
-
 
 ---
 

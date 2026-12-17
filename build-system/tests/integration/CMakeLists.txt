@@ -55,6 +55,12 @@ add_custom_target(integration_tests
     DEPENDS concurrency_test
 )
 
+add_custom_target(run-concurrency-test
+    COMMAND $<TARGET_FILE:concurrency_test>
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+    DEPENDS concurrency_test
+)
+
 # Target for running concurrency test under Valgrind (if available)
 if(UNIX)
     add_custom_target(run-ct-valgrind

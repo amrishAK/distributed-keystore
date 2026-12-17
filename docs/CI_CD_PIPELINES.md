@@ -177,8 +177,8 @@ Measures performance and validates against baselines. Can be run standalone or c
               ▼
      ┌─────────────────────────┐
      │ validate.py             │
-     │ Check: ops/sec, latency │
-     │ vs baseline targets     │
+     │ Check throughput and    │
+     │ scaling thresholds      │
      └────────┬────────────────┘
               │
      ┌────────┴────────┐
@@ -435,7 +435,7 @@ Runs in parallel for two configurations:
 
 ### Responsibilities
 
-Measures throughput and latency across single-threaded and multi-threaded scenarios. Validates that performance meets or exceeds target baselines.
+Measures throughput and latency across single-threaded and multi-threaded scenarios. Validates throughput and scaling efficiency against release thresholds.
 
 ### Steps
 
@@ -455,7 +455,6 @@ Minimum acceptable values defined in `benchmark/scripts/validate.py`:
 
 - **Single-thread throughput:** Target baseline (varies by operation)
 - **Multi-thread throughput:** Target baseline (2,000 threads × 2,000 keys × 4M ops)
-- **Latency (p50, p99):** Target baseline
 
 If actual results fall below targets, the workflow fails. This prevents performance regressions.
 
