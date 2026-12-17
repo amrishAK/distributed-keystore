@@ -35,16 +35,6 @@
 #include "type_definitions/config_type_definitions.h"
 #include "type_definitions/custom_type_definitions.h"
 
-typedef struct
-{
-	unsigned long malloc_calls;
-	unsigned long calloc_calls;
-	unsigned long realloc_calls;
-	unsigned long free_calls;
-	unsigned long slow_path_allocations;
-} memory_allocator_metrics;
-
-
 /**
  * @fn initialize_memory_manager
  * @brief Initializes the memory manager with the specified configuration.
@@ -64,7 +54,8 @@ int initialize_memory_manager(const memory_manager_config config);
  *
  * This function frees any memory and resources allocated for the memory pools,
  * ensuring no memory leaks occur. It should be called before program termination
- * to properly release all memory managed by the memory manager.
+ * to properly release all memory managed by the memory manager. All pool users,
+ * including background workers, must have stopped before this function is called.
  *
  * @return 0 on success, or a negative error code on failure.
  */
@@ -77,6 +68,7 @@ int cleanup_memory_manager(void);
  *
  * This function attempts to allocate a memory block from the designated memory pool.
  * If the pool is exhausted, it falls back to standard malloc().
+ * Pool access is synchronized independently of the client concurrency setting.
  *
  * @return Pointer to the allocated memory block, or NULL if allocation fails.
  */
@@ -130,8 +122,5 @@ void* reallocate_memory(void *ptr, size_t new_size);
  * @param is_pool Indicates whether the memory block was allocated from a pool.
  */
 void free_memory(void* ptr, bool is_pool);
-
-void reset_memory_allocator_metrics(void);
-memory_allocator_metrics get_memory_allocator_metrics(void);
 
 #endif // MEMORY_MANAGER_H

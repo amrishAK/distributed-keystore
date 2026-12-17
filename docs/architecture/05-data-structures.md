@@ -42,7 +42,7 @@ hash_table_memory_pool
     ├── sub_hash_table_ptr ─────────────┐
     ├── snapshot_sub_hash_table_ptr     │ (non-NULL only during resize)
     ├── resizing_buffer_ptr             │ (non-NULL only during resize)
-    ├── resizing_lock (mutex)           │ (guards resize state transitions)
+    ├── resizing_lock (rwlock)           │ (guards fast-path lifetime and resize transitions)
     ├── node_count                      │
     ├── is_resizing (bool)              │
     └── sub_hash_table_config           │
@@ -54,8 +54,8 @@ hash_table_memory_pool
     │
     └── sub_hash_bucket [one per sub-level slot; index = sub_bucket_hash & (total_blocks - 1)]
         ├── linked_list_head ──────────────────┐
-        ├── active_node_count                  │ (soft-deleted nodes not counted)
-        ├── total_node_count                   │ (active + soft-deleted)
+        ├── active_node_count                  │ (atomic; soft-deleted nodes not counted)
+        ├── total_node_count                   │ (atomic; active + soft-deleted)
         ├── max_linked_list_chain_length       │
         ├── is_bloom_filter_enabled (bool)     │
         ├── bloom_filter_ptr                   │ (non-NULL if enabled)
@@ -224,7 +224,7 @@ sub_hash_table_config (held in both hash_bucket and sub_hash_table_memory_pool)
 │   └── Enable Bloom filters in all sub-buckets for negative-lookup optimization
 │
 └── is_concurrency_enabled (bool)
-    └── Gate all lock acquisitions; if false, operate lock-free (single-threaded mode)
+    └── Controls sub-bucket/node locking; hash_bucket resizing_lock still protects resize state and table lifetime
 ```
 
 **Why immutable after creation?**
@@ -242,13 +242,14 @@ The keystore maintains a fast allocation arena for `linked_list_node` structures
 
 ```text
 memory_pool (per sub-hash-table)
-├── pool_ptr (void*, pre-allocated arena)
-├── pool_size (size_t, total bytes allocated)
+├── pool_start_ptr (void*, pre-allocated arena)
 ├── block_size (size_t, sizeof(linked_list_node))
-├── available_blocks (atomic counter)
+├── available_blocks (size_t, remaining sequential blocks)
 ├── total_blocks (size_t)
-├── next_free_block_ptr (void*, stack of free blocks)
-└── pool_lock (pthread_spinlock_t, protects next_free_block_ptr)
+├── next_block_ptr (void*, next sequential block)
+├── reusable_blocks (size_t, free-block stack depth)
+├── free_block_list (void**, stack of reusable blocks)
+└── pool_lock (pthread_mutex_t, protects pool metadata)
 ```
 
 **Allocation strategy:**
@@ -259,40 +260,19 @@ memory_pool (per sub-hash-table)
 **Why a pool?**
 - `linked_list_node` is small (few cache lines) and frequently allocated/freed during collisions
 - Reduces malloc fragmentation and allocation latency
-- Lock contention is minimal (spinlock, short hold time)
+- Lock contention is minimized by a short critical section
 
 See [Memory Management](09-memory-management.md) for detailed ownership semantics and cleanup policy.
 
+When pre-allocation is enabled, the pool mutex is initialized regardless of the
+`is_concurrency_enabled` client setting. Pool metadata is synchronized because
+pool access may occur from concurrent keystore or background-task paths.
+
 ---
 
-## 8. Internal Operation Counters
-
-The implementation maintains global and per-operation counters for instrumentation and diagnostics. These are updated during CRUD operations but **are not part of the stable public API** (no public query function currently exposes them).
-
-```text
-g_data_node_operation_counters (global, thread-safe via atomic operations)
-├── successful_read_operations (atomic counter)
-├── successful_create_operations
-├── successful_update_operations
-├── successful_delete_operations
-├── successful_soft_delete_operations
-├── failed_read_operations
-├── failed_create_operations
-├── failed_update_operations
-├── failed_delete_operations
-├── failed_soft_delete_operations
-└── error_code_counters[100] (frequency map of error codes)
-```
-
-**Purpose:**
-- **Development & debugging** — See operation frequency patterns and failure modes
-- **Performance tuning** — Identify bottleneck operations (e.g., many failed creates → resize triggered often)
-- **Stress testing** — Validate correctness under high concurrency (counter consistency checks)
-
-**Current limitations:**
-- Counters are internal instrumentation only; no public query API
-- Thread-safe via `atomic_load` / `atomic_add` but not exposed in the public `key_store.h`
-- Future enhancement: expose via a `keystore_get_stats()` function (see [docs/DESIGN_DECISIONS.md](../DESIGN_DECISIONS.md) for Future Work)
+The `active_node_count` and `total_node_count` fields remain live C11 atomic
+metadata because insert, delete, and resize paths use them for concurrent
+bookkeeping.
 
 ---
 

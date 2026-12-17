@@ -1,6 +1,6 @@
 # Concurrency Model
 
-The keystore uses **conditional locking** controlled by the `is_concurrency_enabled` configuration flag. When disabled, all lock acquisition is bypassed and operations proceed directly on the data structures (single-threaded safety). When enabled, a **hierarchical four-level lock regime** provides fine-grained concurrency with minimal contention.
+The `is_concurrency_enabled` configuration flag controls sub-bucket and data-node locking. Independently of that setting, normal hash-bucket operations hold `resizing_lock` shared while accessing the live table; resize paths take it exclusively. This lock protects the live-table lifetime as well as resize state.
 
 > **Related:** See [05-data-structures.md](05-data-structures.md) for lock field placement within `data_node`, `sub_hash_bucket`, and `hash_bucket` structures.
 
@@ -29,7 +29,7 @@ The system uses four synchronization primitives, organized from **coarsest scope
 
 | Level | Scope | Primitive | Guards | Wait Type |
 |-------|-------|-----------|--------|-----------|
-| 0 | `hash_bucket` | `pthread_mutex_t resizing_lock` | Resize state flag, snapshot/buffer transitions | Blocking Mutex |
+| 0 | `hash_bucket` | `pthread_rwlock_t resizing_lock` | Resize state and live-table lifetime | Blocking RW-Lock; shared for normal operations, exclusive for resize paths |
 | 1 | `sub_hash_bucket` | `pthread_rwlock_t sub_hash_bucket_lock` | Linked-list structure, insert/remove/cleanup, counters | Blocking RW-Lock |
 | 2 | `data_node` | `pthread_mutex_t lock` | Node value, `is_deleted` state | Blocking Mutex |
 | 3 | Chase Buffer | `pthread_spinlock_t buffer_lock` | Buffer head/tail pointers during resize | Spinning Lock |
@@ -54,18 +54,13 @@ ACQUISITION ORDER (Never Violate)
   Normal Operations                      During Resize
   ──────────────────                     ──────────────
 
-        NO LOCK (single-threaded)             resizing_lock ◄─ Phase 0
-              │                                     │
-        [is_concurrency_enabled?]           [exclusive, serializes clients]
-             /    \                                 │
-           YES    NO                                │
-            │      │                                ├─► snapshot data (read-only)
-            ▼      │                                │
-    sub_hash_bucket_lock                   ├─► new_operation_buffer
-         [RWlock]  │                            ├─► buffer_lock (spinlock, fast)
-            │      │                            │
-            ├─► Phase 1: Traverse              └─► resume clients → Phase 0
-            │                                     lock released
+    resizing_lock [shared]                    resizing_lock [exclusive]
+            │                                         │
+    sub_hash_bucket_lock                         wait for shared holders
+         [RWlock]                                      │
+            │                                  ├─► snapshot data
+            ├─► Phase 1: Traverse               ├─► publish resize state
+            │                                   └─► release; clients route
             ├─► Capture node pointer
             │
             ├─► Release sub_hash_bucket_lock
@@ -147,7 +142,7 @@ Acquire the target node's mutex, verify `is_deleted` state (skip if deleted), re
 
 ## 4. Concurrency During Resize
 
-When a sub-hash-table becomes too crowded (measured by `max_chain_length`), a background resize worker migrates data to a larger table. During this time, client operations must remain safe. The system achieves this through **serialization under resizing_lock** and a **chase buffer** for in-flight operations.
+When a sub-hash-table becomes too crowded (measured by `max_chain_length`), a background resize worker migrates data to a larger table. Normal operations share `resizing_lock` while accessing the live table; resize transitions take it exclusively and wait for those operations to finish. During a resize, client operations use the exclusive resize-aware path and chase buffer.
 
 ### States and Transitions
 
@@ -162,20 +157,23 @@ STATE 0: NORMAL (is_resizing = false)
   │  └─ sub_bucket[...] ──► linked_list_node -> DN │
   └─────────────────────────────────────────────────┘
 
+  • Each client operation first acquires resizing_lock (shared) and checks is_resizing
   • Thread A (SET) ─► acquire sub_lock (read/write) ─► traverse ─► release
                   ─► acquire node->lock ─► modify ─► release
+                  ─► release resizing_lock (shared)
   • Thread B (GET) ─► acquire sub_lock (read) ─► traverse ─► release
                   ─► acquire node->lock ─► read ─► release
   • Thread C (DEL) ─► acquire sub_lock (write) ─► traverse ─► release
                   ─► acquire node->lock ─► set is_deleted ─► release
 
-  ✓ All threads bypass resizing_lock, operate directly on live_table
+  ✓ Normal operations hold resizing_lock shared through live_table access
 
 
 STATE 1: RESIZE_INIT (is_resizing = true, SNAPSHOT_STABLE phase)
 ════════════════════════════════════════════════════════════════════
 
-  Resize worker acquires resizing_lock (exclusive) to initialize:
+  Resize initialization acquires resizing_lock exclusively and waits for normal
+  operations holding it shared to finish before taking the snapshot:
 
   ┌─────────────────────────────┐         ┌──────────────────────┐
   │ live_sub_hash_table         │         │ new_sub_hash_table   │
@@ -192,7 +190,7 @@ STATE 1: RESIZE_INIT (is_resizing = true, SNAPSHOT_STABLE phase)
   • delete_operation_buffer (FIFO queue, holds pending DEL)
 
   Client threads attempting SET/GET/DEL:
-  ├─► ACQUIRE resizing_lock [BLOCKING on resize_worker's exclusive lock]
+  ├─► Release shared resizing_lock, then acquire it exclusively
   ├─► See is_resizing=true
   ├─► Route to new_operation_buffer or delete_operation_buffer (for DEL)
   ├─► RELEASE resizing_lock
@@ -218,8 +216,8 @@ STATE 2: RESIZE_DRAIN (is_resizing = true, DRAIN_BUFFERS phase)
   │  ├─ applies DEL operations ──► delete_operation_buffer    │
   │  └─ [spinlock is brief — just pointer updates]            │
   │                                                            │
-  │  Client threads:                                          │
-  │  ├─ ACQUIRE resizing_lock [brief contention]              │
+  │  Client threads:                                            │
+  │  ├─ Release shared lock; acquire resizing_lock exclusively│
   │  ├─ Route SET/GET to buffers + snapshot                   │
   │  ├─ RELEASE resizing_lock [fast path]                     │
   │  └─ [buffers are eventually applied by chase_worker]      │
@@ -230,7 +228,8 @@ STATE 2: RESIZE_DRAIN (is_resizing = true, DRAIN_BUFFERS phase)
 STATE 3: RESIZE_COMPLETE (is_resizing = false, switch table)
 ═════════════════════════════════════════════════════════════════
 
-  Resize worker acquires resizing_lock (exclusive) to finalize:
+  Resize worker acquires resizing_lock exclusively to finalize,
+  waiting for any resize-path operation to finish:
   ├─ drain remaining buffers
   ├─ swap: live_sub_hash_table = new_sub_hash_table
   ├─ free old table memory
@@ -245,21 +244,21 @@ STATE 3: RESIZE_COMPLETE (is_resizing = false, switch table)
 ```
 Operation         | Normal Mode              | Resize Mode
 ──────────────────┼──────────────────────────┼──────────────────────
-SET (key exists)  | sub_lock (RW) → node_lock | resizing_lock → buffer
+SET (key exists)  | resizing_lock (R) → sub_lock (RW) → node_lock | resizing_lock (W) → buffer
                   | [2 phases, fast]         | [single acquire, fast]
 ──────────────────┼──────────────────────────┼──────────────────────
-SET (new key)     | sub_lock (W) → node_lock | resizing_lock → buffer
+SET (new key)     | resizing_lock (R) → sub_lock (W) → node_lock | resizing_lock (W) → buffer
                   | [2 phases]               | [single acquire]
 ──────────────────┼──────────────────────────┼──────────────────────
-GET               | sub_lock (R) → node_lock | resizing_lock → snap+buf
+GET               | resizing_lock (R) → sub_lock (R) → node_lock | resizing_lock (W) → snap+buf
                   | [2 phases]               | [single acquire]
 ──────────────────┼──────────────────────────┼──────────────────────
-DEL               | sub_lock (W) → node_lock | resizing_lock → del_buf
+DEL               | resizing_lock (R) → sub_lock (W) → node_lock | resizing_lock (W) → del_buf
                   | [2 phases, soft-delete]  | [single acquire]
 ──────────────────┼──────────────────────────┼──────────────────────
 
 Resize Worker:
-- Acquires resizing_lock twice (init + finalize)
+- Uses the exclusive lock for initialization, publishing/unpublishing the new table pointer, and finalization
 - Does NOT hold resizing_lock during bulk copy (DRAIN phase)
 - ✓ Clients continue to run in DRAIN phase (buffers absorb them)
 ```
@@ -273,7 +272,7 @@ CLIENT THREAD (during resize)              CHASE WORKER
 ═════════════════════════════════════════════════════════════
 
 Step 1: Acquire resizing_lock
-  [brief mutex wait — fast path]
+  [exclusive lock for resize-aware routing; normal fast paths use the shared lock]
 
 Step 2: Check is_resizing
   ✓ is_resizing == true
@@ -289,8 +288,7 @@ Step 4: Release resizing_lock
   [fast — uncontended]
 
 Step 5: Return to client
-  ✓ total time: ~1 microsecond
-     (depends on mutex contention)
+  ✓ operation completes after exclusive-lock contention
 
                                            Step 6: Drain buffer
                                            acquire buffer_lock
@@ -314,7 +312,8 @@ The strict lock ordering enforced in §2 **guarantees no deadlock**. Here's why:
 ### The Ordering Rule (Always Enforce)
 
 ```
-resizing_lock (0) ─► sub_hash_bucket_lock (1) ─► data_node.lock (2)
+resizing_lock (0; shared on normal path, exclusive on resize path)
+    ─► sub_hash_bucket_lock (1) ─► data_node.lock (2)
                           │
                           ├─► buffer_lock (3) [only during resize drain]
                           └─► [never loop back to (0), (1), (2)]
@@ -328,8 +327,9 @@ resizing_lock (0) ─► sub_hash_bucket_lock (1) ─► data_node.lock (2)
 
 | Code Path | Lock Sequence | Cycle? |
 |-----------|-------|--------|
-| Normal SET/GET/DEL | resizing_lock → sub_lock → node_lock | ✓ No |
-| Resize init/finalize | resizing_lock (exclusive) only | ✓ No |
+| Normal SET/GET/DEL | resizing_lock (shared) → sub_lock → node_lock | ✓ No |
+| Resize init | resizing_lock (exclusive) | ✓ No |
+| Resize finalize | resizing_lock (exclusive) → sub-level locks as needed | ✓ No |
 | Resize drain (chase worker) | buffer_lock (spinlock only) | ✓ No |
 | Snapshot migration | NO LOCKS | ✓ No |
 
@@ -378,17 +378,13 @@ The sub-bucket's read/write lock ensures that concurrent readers and writers see
 
 ## 7. Single-Threaded Mode
 
-When `is_concurrency_enabled = false`, the configuration disables all lock acquisition:
+When `is_concurrency_enabled = false`, sub-bucket concurrency locking may be disabled, but hash-bucket operations still use `resizing_lock` shared to protect resize state and live-table lifetime:
 
 ```c
-// Pseudo-code
-if (is_concurrency_enabled) {
-    pthread_mutex_lock(&resizing_lock);
-}
-// ... operation ...
-if (is_concurrency_enabled) {
-    pthread_mutex_unlock(&resizing_lock);
-}
+// Normal hash-bucket path; required even when client concurrency is disabled.
+pthread_rwlock_rdlock(&resizing_lock);
+// Check is_resizing and, when false, access the live table while held.
+pthread_rwlock_unlock(&resizing_lock);
 ```
 
 **Advantages:**
